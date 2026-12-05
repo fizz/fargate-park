@@ -15,7 +15,22 @@
 #   fargate-park status  --cluster C --profile P --region R
 #   fargate-park park    --cluster C --profile P --region R [--only a,b] [--deep]
 #                        [--with-nat] [--release-eip] [--with-alb] [--alb-adopt]
-#                        [--dns-profile A,B] [--no-dns] [--dry-run]
+#                        [--dns-profile A,B] [--parked-page D] [--no-dns] [--dry-run]
+#
+# A parked environment keeps answering on its public names. Park points every
+# record aimed at the load balancer at a parked page on CloudFront, waits until
+# Route53 reports the change INSYNC, and checks that the page answers on each
+# name with a certificate that covers it -- all before a single service stops.
+# Unpark brings everything back, checks the application through the rebuilt
+# balancer, and only then points the names back. DNS moves first on the way down
+# and last on the way up, so a run that fails halfway leaves the parked page up:
+# a park that stops early costs money, and an unpark that stops early is still
+# parked. Neither one is an outage.
+#
+# --parked-page names the CloudFront domain of that page. Park stores it in
+# /fargate-park/<cluster>-settings, so it is given once, not every weekend. A
+# park that would move records and has no parked page stops before it changes
+# anything.
 #
 # --alb-adopt is for a balancer that Terraform manages. Park deletes it as usual,
 # and records that Terraform builds it back. Unpark then builds nothing: it
@@ -52,7 +67,7 @@ set -euo pipefail
 
 ACTION="${1:-}"; shift || true
 CLUSTER=""; PROFILE=""; REGION=""; ONLY=""; DRY=0; WITH_NAT=0; RELEASE_EIP=0
-WITH_ALB=0; DNS_PROFILES=""; ALB_ONLY=0; DEEP=0; NO_DNS=0; ALB_ADOPT=0
+WITH_ALB=0; DNS_PROFILES=""; ALB_ONLY=0; DEEP=0; NO_DNS=0; ALB_ADOPT=0; PARKED_PAGE=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -74,6 +89,7 @@ while [ $# -gt 0 ]; do
     --dns-profile) DNS_PROFILES="$2"; shift 2 ;;
     --no-dns)   NO_DNS=1; shift ;;
     --alb-adopt) ALB_ADOPT=1; shift ;;
+    --parked-page) PARKED_PAGE="${2%.}"; shift 2 ;;
     --dry-run)  DRY=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -81,7 +97,7 @@ done
 
 case "$ACTION" in
   park|unpark|status) ;;
-  *) echo "usage: fargate-park <park|unpark|status> --cluster C --profile P --region R [--only a,b] [--deep | --with-nat --release-eip --with-alb] [--alb-only] [--alb-adopt] [--dns-profile A,B] [--no-dns] [--dry-run]" >&2
+  *) echo "usage: fargate-park <park|unpark|status> --cluster C --profile P --region R [--only a,b] [--deep | --with-nat --release-eip --with-alb] [--alb-only] [--alb-adopt] [--dns-profile A,B] [--parked-page D] [--no-dns] [--dry-run]" >&2
      exit 2 ;;
 esac
 
@@ -118,6 +134,20 @@ if [ "$ALB_ADOPT" = 1 ] && { [ "$ACTION" != park ] || [ "$WITH_ALB" != 1 ]; }; t
   exit 2
 fi
 
+if [ -n "$PARKED_PAGE" ] && { [ "$ACTION" != park ] || [ "$WITH_ALB" != 1 ]; }; then
+  echo "--parked-page is a park flag, and only means anything with --with-alb." >&2
+  echo "Unpark points the names back at the balancer and needs no page." >&2
+  exit 2
+fi
+
+# The alias target below is CloudFront's own hosted zone, which only holds
+# CloudFront domains. Anything else would be accepted by Route53 and never answer.
+case "$PARKED_PAGE" in
+  ""|*.cloudfront.net) ;;
+  *) echo "--parked-page takes a CloudFront domain (dxxxx.cloudfront.net), not $PARKED_PAGE" >&2
+     exit 2 ;;
+esac
+
 if [ -z "$CLUSTER" ] || [ -z "$PROFILE" ] || [ -z "$REGION" ]; then
   echo "--cluster, --profile and --region are all required" >&2
   exit 2
@@ -143,6 +173,10 @@ PARAM="/fargate-park/${CLUSTER}"
 # eats most of that on its own, so one merged blob puts the service counts --
 # the thing this tool exists to protect -- one rule away from being unwritable.
 ALB_PARAM="/fargate-park/${CLUSTER}-alb"
+# Settings outlive a park cycle; unpark never deletes this one.
+SETTINGS_PARAM="/fargate-park/${CLUSTER}-settings"
+# Every CloudFront distribution is an alias target in this one fixed zone.
+CLOUDFRONT_ZONE="Z2FDTNDATAQYW2"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -296,10 +330,12 @@ nat_restore() {
 # what the blob holds.
 #
 # The DNS name does not survive. AWS mints a new one on every create, so any
-# record aimed at the old name is left pointing at a hostname this account no
-# longer owns -- a dangling CNAME, and a subdomain takeover waiting for someone
-# to claim the freed ELB name. So park records those records and deletes them,
-# and unpark recreates them against the new name.
+# record left aimed at the old name points at a hostname this account no longer
+# owns -- a dangling CNAME, and a subdomain takeover waiting for someone to claim
+# the freed ELB name. So park records those records and points them at the
+# parked page before the balancer goes, and unpark points them at the new name
+# once the application answers through it. A record is never deleted: a name
+# that stops resolving is an outage, not a park.
 #
 # Those zones routinely live in a different account from the load balancer:
 # an app's load balancer can sit in a workload account while its zone,
@@ -437,18 +473,20 @@ elif mode == "dns_match":
             }))
 
 elif mode == "dns_change":
-    # One Route53 change batch, aiming a recorded record at wherever the load
-    # balancer landed this time. DELETE needs the value the record has NOW, so
-    # park passes the old name and unpark passes the new one.
+    # One Route53 change batch, aiming a recorded record at the parked page
+    # (park) or at wherever the load balancer landed this time (unpark).
     rec = json.loads(sys.argv[2])
     action, dns_name, zone_id = sys.argv[3], sys.argv[4], sys.argv[5]
     rrs = {"Name": rec["name"], "Type": rec["type"]}
     if rec["kind"] == "alias":
-        prefix = "dualstack." if rec.get("dualstack") else ""
+        # A CloudFront alias takes no dualstack. prefix, and Route53 refuses
+        # target health on one. The record keeps both for the way back.
+        to_cloudfront = zone_id == "Z2FDTNDATAQYW2"
+        prefix = "dualstack." if rec.get("dualstack") and not to_cloudfront else ""
         rrs["AliasTarget"] = {
             "HostedZoneId": zone_id,
             "DNSName": prefix + dns_name,
-            "EvaluateTargetHealth": rec.get("eth", False),
+            "EvaluateTargetHealth": False if to_cloudfront else rec.get("eth", False),
         }
     else:
         rrs["TTL"] = rec.get("ttl", 300)
@@ -464,6 +502,8 @@ elif mode == "blob":
     snap["dnsProfiles"] = [p for p in sys.argv[4].split(",") if p]
     if len(sys.argv) > 5 and sys.argv[5] == "1":
         snap["alb"]["adopt"] = True
+    if len(sys.argv) > 6 and sys.argv[6]:
+        snap["parkedPage"] = sys.argv[6]
     snap["parked_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
     # Compact, not indented. A Standard SSM parameter stops at 4096 bytes and
     # pretty-printing five listener rules spends 40% of that on whitespace; the
@@ -592,21 +632,111 @@ alb_dns_find() {
 }
 
 alb_dns_apply() {
-  # action is DELETE at park (against the name the record still holds) or UPSERT
-  # at unpark (against the name the rebuilt balancer just got).
+  # Aims one recorded record at DNSNAME in ZONEID and waits for Route53 to report
+  # the change INSYNC. Returns non-zero when Route53 refuses the change or never
+  # finishes it; the caller decides whether that stops the run.
   local rec="$1" action="$2" dnsname="$3" zoneid="$4"
-  local prof name
+  local prof name zone changeid
   prof=$(printf '%s' "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["profile"])')
   name=$(printf '%s' "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')
+  zone=$(printf '%s' "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["zoneId"])')
   python3 "$ALBHELPER" dns_change "$rec" "$action" "$dnsname" "$zoneid" > "$TMP/change.json"
-  local dnserr
-  if dnserr=$(AWS_PROFILE="$prof" aws route53 change-resource-record-sets \
-       --hosted-zone-id "$(printf '%s' "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["zoneId"])')" \
-       --change-batch "file://$TMP/change.json" 2>&1 >/dev/null); then
-    echo "  ${action} ${name} via profile ${prof}"
-  else
-    echo "  WARNING: could not ${action} ${name} in profile ${prof}: ${dnserr}"
+  if ! changeid=$(AWS_PROFILE="$prof" aws route53 change-resource-record-sets \
+         --hosted-zone-id "$zone" --change-batch "file://$TMP/change.json" \
+         --query 'ChangeInfo.Id' --output text 2>"$TMP/dnserr"); then
+    echo "  could not ${action} ${name} in profile ${prof}: $(cat "$TMP/dnserr")" >&2
+    return 1
   fi
+  if ! AWS_PROFILE="$prof" aws route53 wait resource-record-sets-changed \
+         --id "$changeid" 2>"$TMP/dnserr"; then
+    echo "  ${name} did not reach INSYNC (${changeid}): $(cat "$TMP/dnserr")" >&2
+    return 1
+  fi
+  echo "  ${name} -> ${dnsname} (INSYNC, profile ${prof})"
+}
+
+# The name to test for a record. A wildcard record answers for any label under
+# it, so the test uses one that nothing else would serve.
+check_host() {
+  local n="${1%.}"
+  n="${n//\\052/fargate-park-check}"
+  printf '%s' "${n/#\*/fargate-park-check}"
+}
+
+# The HTTP status of https://HOST/ served from TARGET, with the certificate
+# checked against HOST. 000 means no answer, and that includes a certificate
+# that does not cover HOST: a browser would refuse that page too.
+answers() {
+  curl -sS -o /dev/null -w '%{http_code}' --max-time 15 \
+       --connect-to "$1:443:$2:443" "https://$1/" 2>/dev/null || true
+}
+
+# The parked page must answer on every recorded name before anything behind the
+# balancer stops. Any HTTP status counts: the page is a maintenance notice, and
+# a 503 from it is the page working.
+parked_verify() {
+  local recs="$1" rec host code failed=0
+  while IFS= read -r rec; do
+    host=$(check_host "$(printf '%s' "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')")
+    code=$(answers "$host" "$PARKED_PAGE")
+    if [ "$code" = 000 ]; then
+      echo "  the parked page does not answer for $host (no response, or no certificate covering it)" >&2
+      failed=1
+    else
+      echo "  $host answers from the parked page (HTTP $code)"
+    fi
+  done < "$recs"
+  return "$failed"
+}
+
+# Unpark points a name back only when the application answers for it through
+# the rebuilt balancer. Wildcard records are skipped: no single name tests them,
+# and they share the balancer the explicit names just proved. Up to 10 minutes,
+# because tasks take a while to pass the target group's health check.
+app_verify() {
+  local recs="$1" lbdns="$2" rec name host code tries
+  while IFS= read -r rec; do
+    name=$(printf '%s' "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')
+    case "$name" in '\052.'*|'*.'*) continue ;; esac
+    host="${name%.}"
+    tries=0
+    while :; do
+      code=$(answers "$host" "$lbdns")
+      case "$code" in
+        2??|3??|4??) echo "  $host answers through $lbdns (HTTP $code)"; break ;;
+      esac
+      tries=$((tries + 1))
+      if [ "$tries" -ge 40 ]; then
+        echo "  $host does not answer through $lbdns after 10 minutes (last HTTP $code)" >&2
+        return 1
+      fi
+      sleep 15
+    done
+  done < "$recs"
+}
+
+# Points the recorded names at the balancer in $TMP/newlb, skipping any record
+# that already points there: Terraform may own and have written some of them.
+alb_dns_to_balancer() {
+  local recs="$1" newdns newzone rec prof zone rname rtype
+  read -r newdns newzone < "$TMP/newlb"
+  while IFS= read -r rec; do
+    prof=$(printf '%s' "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["profile"])')
+    zone=$(printf '%s' "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["zoneId"])')
+    rname=$(printf '%s' "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')
+    rtype=$(printf '%s' "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["type"])')
+    if AWS_PROFILE="$prof" aws route53 list-resource-record-sets --hosted-zone-id "$zone" \
+         --start-record-name "$rname" --start-record-type "$rtype" --max-items 1 \
+         --query 'ResourceRecordSets' --output json > "$TMP/one-rrset.json" 2>/dev/null \
+       && python3 "$ALBHELPER" dns_match "$newdns" "$prof" "$zone" "$TMP/one-rrset.json" \
+            | python3 -c 'import json,sys
+want = sys.argv[1].rstrip(".").lower()
+sys.exit(0 if any(json.loads(l)["name"].rstrip(".").lower() == want for l in sys.stdin if l.strip()) else 1)' "$rname"; then
+      echo "  ${rname} already points at the balancer"
+    else
+      alb_dns_apply "$rec" UPSERT "$newdns" "$newzone" || return 1
+    fi
+  done < "$recs"
 }
 
 alb_rule_create() {
@@ -713,28 +843,8 @@ for r in json.load(sys.stdin).get("rules") or []: print(json.dumps(r))' \
   newzone=$(aws elbv2 describe-load-balancers --region "$REGION" --load-balancer-arns "$arn" \
               --query 'LoadBalancers[0].CanonicalHostedZoneId' --output text)
   echo "  $name is at $newdns"
-
-  # Terraform writes some of these records itself. Write only the ones that are
-  # not aimed at the balancer yet, so a Terraform-owned record is never touched.
-  printf '%s' "$blob" | python3 "$ALBHELPER" iter dns \
-  | while IFS= read -r rec; do
-      local prof zone rname rtype
-      prof=$(printf '%s' "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["profile"])')
-      zone=$(printf '%s' "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["zoneId"])')
-      rname=$(printf '%s' "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')
-      rtype=$(printf '%s' "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["type"])')
-      if AWS_PROFILE="$prof" aws route53 list-resource-record-sets --hosted-zone-id "$zone" \
-           --start-record-name "$rname" --start-record-type "$rtype" --max-items 1 \
-           --query 'ResourceRecordSets' --output json > "$TMP/one-rrset.json" 2>/dev/null \
-         && python3 "$ALBHELPER" dns_match "$newdns" "$prof" "$zone" "$TMP/one-rrset.json" \
-              | python3 -c 'import json,sys
-want = sys.argv[1].rstrip(".").lower()
-sys.exit(0 if any(json.loads(l)["name"].rstrip(".").lower() == want for l in sys.stdin if l.strip()) else 1)' "$rname"; then
-        echo "  ${rname} is already aimed at the balancer"
-      else
-        alb_dns_apply "$rec" UPSERT "$newdns" "$newzone"
-      fi
-    done
+  # DNS waits until the application answers through it; see the unpark action.
+  printf '%s %s\n' "$newdns" "$newzone" > "$TMP/newlb"
 }
 
 alb_restore() {
@@ -824,11 +934,8 @@ for r in json.loads(json.load(sys.stdin)["rules"]):
   newzone=$(aws elbv2 describe-load-balancers --region "$REGION" --load-balancer-arns "$arn" \
               --query 'LoadBalancers[0].CanonicalHostedZoneId' --output text)
   echo "  $name is at $newdns"
-
-  printf '%s' "$blob" | python3 "$ALBHELPER" iter dns \
-  | while IFS= read -r rec; do
-      alb_dns_apply "$rec" UPSERT "$newdns" "$newzone"
-    done
+  # DNS waits until the application answers through it; see the unpark action.
+  printf '%s %s\n' "$newdns" "$newzone" > "$TMP/newlb"
 }
 
 HELPER="$TMP/helper.py"
@@ -998,13 +1105,35 @@ park)
       printf '%s' "$SNAP" > "$TMP/alb-snap.json"
       OLDDNS=$(printf '%s' "$SNAP" | python3 "$ALBHELPER" get alb.previousDnsName)
       alb_dns_find "$OLDDNS"
+      # A park that stopped after moving DNS left the records on the parked page,
+      # so this search finds nothing. The last park's record of this same
+      # balancer still lists them.
+      if [ ! -s "$TMP/dns.jsonl" ] \
+         && PRIORALB=$(aws ssm get-parameter --name "$ALB_PARAM" --region "$REGION" \
+                         --query 'Parameter.Value' --output text 2>/dev/null) \
+         && [ "$(printf '%s' "$PRIORALB" | python3 "$ALBHELPER" get alb.previousArn)" = "$ALB_ARNS" ]; then
+        printf '%s' "$PRIORALB" | python3 "$ALBHELPER" iter dns > "$TMP/dns.jsonl"
+        echo "no record points at $OLDDNS any more; using the records the last park of it saved"
+      fi
       if [ ! -s "$TMP/dns.jsonl" ] && [ "$NO_DNS" != 1 ]; then
         echo "no Route53 record in profile(s) ${DNS_PROFILES:-$PROFILE} points at $OLDDNS" >&2
         echo "pass the --dns-profile of the account that holds the zone," >&2
         echo "or --no-dns if this balancer has no public name" >&2
         exit 1
       fi
-      ALBBLOB=$(python3 "$ALBHELPER" blob "$TMP/alb-snap.json" "$TMP/dns.jsonl" "${DNS_PROFILES:-$PROFILE}" "$ALB_ADOPT")
+      if [ -s "$TMP/dns.jsonl" ] && [ -z "$PARKED_PAGE" ]; then
+        if SETTINGS=$(aws ssm get-parameter --name "$SETTINGS_PARAM" --region "$REGION" \
+                        --query 'Parameter.Value' --output text 2>/dev/null); then
+          PARKED_PAGE=$(printf '%s' "$SETTINGS" | python3 "$ALBHELPER" get parkedPage)
+        fi
+        if [ -z "$PARKED_PAGE" ]; then
+          echo "no parked page for $CLUSTER. Without one, its names would stop resolving." >&2
+          echo "pass --parked-page <dxxxx.cloudfront.net> once; it is kept in $SETTINGS_PARAM." >&2
+          echo "Nothing was changed." >&2
+          exit 1
+        fi
+      fi
+      ALBBLOB=$(python3 "$ALBHELPER" blob "$TMP/alb-snap.json" "$TMP/dns.jsonl" "${DNS_PROFILES:-$PROFILE}" "$ALB_ADOPT" "$PARKED_PAGE")
     fi
   fi
 
@@ -1052,6 +1181,31 @@ park)
   fi
   echo "recorded."
 
+  # DNS first. Every name moves to the parked page, and the page has to answer
+  # on each of them, before anything behind the balancer stops. A failure here
+  # leaves everything running: some names may already show the parked page,
+  # and a second park finishes the job.
+  if [ -n "$ALBBLOB" ]; then
+    printf '%s' "$ALBBLOB" | python3 "$ALBHELPER" iter dns > "$TMP/recs.jsonl"
+    if [ -s "$TMP/recs.jsonl" ]; then
+      echo "pointing the names at the parked page $PARKED_PAGE:"
+      while IFS= read -r REC; do
+        if ! alb_dns_apply "$REC" UPSERT "$PARKED_PAGE" "$CLOUDFRONT_ZONE"; then
+          echo "stopped before any service, load balancer or NAT changed" >&2
+          exit 1
+        fi
+      done < "$TMP/recs.jsonl"
+      if ! parked_verify "$TMP/recs.jsonl"; then
+        echo "stopped before any service, load balancer or NAT changed." >&2
+        echo "The names point at the parked page; fix the page (its alternate domains" >&2
+        echo "and certificate) and park again." >&2
+        exit 1
+      fi
+      aws ssm put-parameter --name "$SETTINGS_PARAM" --region "$REGION" --type String \
+          --overwrite --value "{\"parkedPage\":\"$PARKED_PAGE\"}" >/dev/null
+    fi
+  fi
+
   if [ "$ALB_ONLY" != 1 ]; then
     printf '%s' "$BLOB" | python3 "$HELPER" keys \
     | while IFS= read -r S; do
@@ -1061,17 +1215,8 @@ park)
       done
   fi
 
-  # Load balancer after the services: deleting it under a running service just
-  # 503s whatever is still pointed at it.
+  # Load balancer after the services, and after every name has left it.
   if [ -n "$ALBBLOB" ]; then
-    OLDDNS=$(printf '%s' "$ALBBLOB" | python3 "$ALBHELPER" get alb.previousDnsName)
-    OLDZONE=$(printf '%s' "$ALBBLOB" | python3 "$ALBHELPER" get alb.previousCanonicalHostedZoneId)
-    # DNS before the balancer, so a failure here never leaves a record aimed at
-    # a hostname the account has already given up.
-    printf '%s' "$ALBBLOB" | python3 "$ALBHELPER" iter dns \
-    | while IFS= read -r REC; do
-        alb_dns_apply "$REC" DELETE "$OLDDNS" "$OLDZONE"
-      done
     ALBARN=$(printf '%s' "$ALBBLOB" | python3 "$ALBHELPER" get alb.previousArn)
     # Deletion protection guards against deleting by mistake; this delete is on
     # purpose. The snapshot already holds the attribute as it was, so unpark turns
@@ -1148,7 +1293,6 @@ unpark)
     else
       alb_restore "$ALBSTATE"
     fi
-    aws ssm delete-parameter --name "$ALB_PARAM" --region "$REGION" >/dev/null 2>&1 || true
   fi
 
   printf '%s' "$STATE" | python3 "$HELPER" pairs \
@@ -1159,12 +1303,36 @@ unpark)
     done
   # Only clear the service state when the services were actually restored.
   # Deleting it after an --alb-only unpark would throw away the desired counts
-  # that are the whole reason this tool exists.
+  # that are the whole reason this tool exists. It goes before the DNS step, so
+  # a second unpark after a DNS failure does not build a second NAT.
   if [ "$ALB_ONLY" != 1 ]; then
     aws ssm delete-parameter --name "$PARAM" --region "$REGION" >/dev/null 2>&1 || true
-    echo "park state cleared."
+    echo "service park state cleared."
   else
     echo "service park state at $PARAM left in place."
+  fi
+
+  # DNS last. The names stay on the parked page until the application answers
+  # through the rebuilt balancer. The load balancer record stays in SSM until
+  # they move, so a second unpark finishes the job.
+  if [ -n "$ALBSTATE" ]; then
+    printf '%s' "$ALBSTATE" | python3 "$ALBHELPER" iter dns > "$TMP/recs.jsonl"
+    if [ -s "$TMP/recs.jsonl" ]; then
+      read -r NEWDNS _ < "$TMP/newlb"
+      echo "checking the application through $NEWDNS:"
+      if ! app_verify "$TMP/recs.jsonl" "$NEWDNS"; then
+        echo "the names still point at the parked page. Fix the application, then unpark again;" >&2
+        echo "the load balancer record at $ALB_PARAM is kept for that." >&2
+        exit 1
+      fi
+      echo "pointing the names back at the balancer:"
+      if ! alb_dns_to_balancer "$TMP/recs.jsonl"; then
+        echo "some names still point at the parked page; unpark again to finish." >&2
+        exit 1
+      fi
+    fi
+    aws ssm delete-parameter --name "$ALB_PARAM" --region "$REGION" >/dev/null 2>&1 || true
+    echo "load balancer park state cleared."
   fi
   ;;
 esac
