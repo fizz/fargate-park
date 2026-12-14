@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# A stand-in for the aws CLI. Each call is appended to $FAKE_AWS_LOG, and the
+# FAKE_* variables choose how each read answers:
+#
+#   FAKE_LIST          ok | empty | denied          ecs list-services
+#   FAKE_SUBNETS       ok | denied                  ecs describe-services, subnets
+#   FAKE_TGS           none | denied                ecs describe-services, target groups
+#   FAKE_SSM_MAIN      missing | denied | <value>   /fargate-park/<cluster>
+#   FAKE_SSM_ALB       missing | denied | <value>   /fargate-park/<cluster>-alb
+#   FAKE_SSM_SETTINGS  missing | denied | <value>   /fargate-park/<cluster>-settings
+set -u
+printf '%s\n' "$*" >> "${FAKE_AWS_LOG:?}"
+
+deny() {
+  echo "An error occurred (AccessDeniedException) when calling the $1 operation: User: arn:aws:sts::111111111111:assumed-role/ci/run is not authorized to perform: $2" >&2
+  exit 254
+}
+
+arg() {
+  local want="$1"; shift
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "$want" ]; then printf '%s' "${2:-}"; return; fi
+    shift
+  done
+}
+
+case "$1 $2" in
+  "ecs list-services")
+    case "${FAKE_LIST:-ok}" in
+      ok)     printf 'arn:aws:ecs:us-east-1:111111111111:service/demo/api\tarn:aws:ecs:us-east-1:111111111111:service/demo/web\n' ;;
+      empty)  printf '\n' ;;
+      denied) deny ListServices ecs:ListServices ;;
+    esac ;;
+  "ecs describe-services")
+    query=$(arg --query "$@")
+    case "$query" in
+      *networkConfiguration*)
+        case "${FAKE_SUBNETS:-ok}" in
+          ok)     printf 'subnet-aaa\n' ;;
+          denied) deny DescribeServices ecs:DescribeServices ;;
+        esac ;;
+      *loadBalancers*)
+        case "${FAKE_TGS:-none}" in
+          none)   printf '\n' ;;
+          denied) deny DescribeServices ecs:DescribeServices ;;
+        esac ;;
+      *)
+        printf '[{"service":"api","desired":1,"running":1},{"service":"web","desired":2,"running":2}]\n' ;;
+    esac ;;
+  "ssm get-parameter")
+    name=$(arg --name "$@")
+    case "$name" in
+      *-alb)      answer="${FAKE_SSM_ALB:-missing}" ;;
+      *-settings) answer="${FAKE_SSM_SETTINGS:-missing}" ;;
+      *)          answer="${FAKE_SSM_MAIN:-missing}" ;;
+    esac
+    case "$answer" in
+      missing) echo "An error occurred (ParameterNotFound) when calling the GetParameter operation: " >&2; exit 254 ;;
+      denied)  deny GetParameter ssm:GetParameter ;;
+      *)       printf '%s\n' "$answer" ;;
+    esac ;;
+  "ssm put-parameter"|"ssm delete-parameter"|"ecs update-service")
+    printf '{}\n' ;;
+  *)
+    echo "fake aws: no answer for: $*" >&2
+    exit 99 ;;
+esac
