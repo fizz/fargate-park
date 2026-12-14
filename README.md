@@ -68,9 +68,13 @@ If Terraform built the load balancer, a load balancer that unpark builds has a n
 
 `bash`, `aws` (CLI v2) and `python3`. Nothing else.
 
+The tests need [bats](https://github.com/bats-core/bats-core) and run against a stand-in for the `aws` CLI, so they touch no account: `bats tests/`.
+
 ## Permissions
 
 `status` and every `--dry-run` need only the read actions. The tool uses the profile's credentials in the cluster's account, and each `--dns-profile` for Route53.
+
+A read the profile is not allowed to make stops the run with a non-zero exit and the AWS error. It never reads as "nothing there": a denied `ecs:ListServices` is not an empty cluster, and a denied `ssm:GetParameter` is not "not parked". Only a real absence (an empty cluster, `ParameterNotFound`) takes the empty path.
 
 | Service | Read | Write |
 |---|---|---|

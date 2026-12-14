@@ -180,21 +180,68 @@ CLOUDFRONT_ZONE="Z2FDTNDATAQYW2"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
+# A read that fails must stop the run, never read as "nothing there". An access
+# error taken for an empty answer is a park that scales nothing and exits 0.
+# Bash gives two ways to lose a failure: `done < <(f)` drops f's exit status,
+# and a function run inside $(...) runs without -e. So each read below checks
+# its own aws call, and each caller checks the read.
+
+# Runs aws with the remaining arguments. Prints its output and returns 0 when
+# it succeeds. Returns 1, printing nothing, when it fails with the error code in
+# $1: the thing asked about does not exist. Any other failure prints aws's own
+# message and returns 2.
+aws_or_absent() {
+  local absent="$1" out
+  shift
+  if out=$(aws "$@" 2>"$TMP/aws-err"); then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  if grep -q "($absent)" "$TMP/aws-err"; then
+    return 1
+  fi
+  cat "$TMP/aws-err" >&2
+  return 2
+}
+
+# Sets REPLY to the value of SSM parameter $1 and returns 0, or returns 1 when
+# the parameter does not exist. Any other failure stops the run.
+ssm_read() {
+  local rc=0
+  REPLY=$(aws_or_absent ParameterNotFound ssm get-parameter --name "$1" --region "$REGION" \
+            --query 'Parameter.Value' --output text) || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) REPLY=""; return 1 ;;
+    *) echo "cannot read $1" >&2; exit 1 ;;
+  esac
+}
+
 list_services() {
-  aws ecs list-services --cluster "$CLUSTER" --region "$REGION" \
-      --query 'serviceArns[]' --output text \
-    | tr '\t' '\n' | sed 's#.*/##' | grep -v '^$' | sort
+  local arns
+  arns=$(aws ecs list-services --cluster "$CLUSTER" --region "$REGION" \
+           --query 'serviceArns[]' --output text) || return 1
+  printf '%s\n' "$arns" | tr '\t' '\n' | sed 's#.*/##' \
+    | { grep -v -e '^$' -e '^None$' || true; } | sort
+}
+
+# Fills SVC with every service in the cluster. An empty cluster leaves it
+# empty; a cluster that cannot be listed stops the run.
+load_services() {
+  local listing line
+  if ! listing=$(list_services); then
+    echo "cannot list the services in $CLUSTER. Nothing was changed." >&2
+    exit 1
+  fi
+  while IFS= read -r line; do
+    if [ -n "$line" ]; then SVC+=("$line"); fi
+  done <<< "$listing"
 }
 
 describe_services() {
   aws ecs describe-services --cluster "$CLUSTER" --region "$REGION" --services "$@" \
     --query 'services[].{service:serviceName,desired:desiredCount,running:runningCount}' \
     --output json
-}
-
-read_state() {
-  aws ssm get-parameter --name "$PARAM" --region "$REGION" \
-      --query 'Parameter.Value' --output text 2>/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -230,10 +277,13 @@ nat_snapshot() {
   # own NAT, and a park of one must not cut another off. The path is service ->
   # its awsvpc subnets -> each subnet's route table (or the VPC's main table when
   # the subnet has no explicit association) -> the NAT on its routes.
-  local subnets vpc natids
-  subnets=$(aws ecs describe-services --cluster "$CLUSTER" --region "$REGION" --services "$@" \
-      --query 'services[].networkConfiguration.awsvpcConfiguration.subnets[]' --output text \
-    | tr '\t' '\n' | grep -v -e '^$' -e '^None$' | sort -u || true)
+  local subnets vpc natids natrc=0
+  if ! subnets=$(aws ecs describe-services --cluster "$CLUSTER" --region "$REGION" --services "$@" \
+      --query 'services[].networkConfiguration.awsvpcConfiguration.subnets[]' --output text); then
+    echo "cannot read the services' subnets to find their NAT gateway. Nothing was changed." >&2
+    exit 1
+  fi
+  subnets=$(printf '%s\n' "$subnets" | tr '\t' '\n' | { grep -v -e '^$' -e '^None$' || true; } | sort -u)
   if [ -z "$subnets" ]; then
     echo '{}'
     return 0
@@ -254,15 +304,26 @@ nat_snapshot() {
     echo "narrow the park with --only, or park without --with-nat" >&2
     exit 1
   fi
-  aws ec2 describe-nat-gateways --region "$REGION" --nat-gateway-ids "$natids" \
+  # A route can still name a NAT that was deleted long enough ago to be gone from
+  # the API. That NAT is no NAT to park; any other failure stops the run.
+  aws_or_absent NatGatewayNotFound ec2 describe-nat-gateways --region "$REGION" --nat-gateway-ids "$natids" \
       --filter Name=state,Values=available \
       --query 'NatGateways[0].{id:NatGatewayId,subnet:SubnetId,alloc:NatGatewayAddresses[0].AllocationId,ip:NatGatewayAddresses[0].PublicIp}' \
-      --output json > "$TMP/nat.json" 2>/dev/null || echo 'null' > "$TMP/nat.json"
+      --output json > "$TMP/nat.json" || natrc=$?
+  case "$natrc" in
+    0) ;;
+    1) echo 'null' > "$TMP/nat.json" ;;
+    *) echo "cannot describe NAT gateway $natids. Nothing was changed." >&2; exit 1 ;;
+  esac
   # Every route aimed at this NAT is recorded, not only the services' own, so
   # unpark restores the whole VPC's egress. A NAT's routes are all in its VPC.
-  aws ec2 describe-route-tables --region "$REGION" --filters Name=vpc-id,Values="$vpc" \
+  # A record without them would bring the NAT back with nothing routed to it.
+  if ! aws ec2 describe-route-tables --region "$REGION" --filters Name=vpc-id,Values="$vpc" \
       --query 'RouteTables[].{rtb:RouteTableId,routes:Routes[?NatGatewayId!=null].[DestinationCidrBlock,NatGatewayId]}' \
-      --output json > "$TMP/rtb.json" 2>/dev/null || echo '[]' > "$TMP/rtb.json"
+      --output json > "$TMP/rtb.json"; then
+    echo "cannot read the routes aimed at $natids. Nothing was changed." >&2
+    exit 1
+  fi
   python3 "$HELPER" collect "$TMP/nat.json" "$TMP/rtb.json"
 }
 
@@ -285,15 +346,24 @@ nat_delete() {
 }
 
 nat_restore() {
-  local blob="$1" subnet alloc newid
+  local blob="$1" subnet alloc newid addrrc=0
   subnet=$(printf '%s' "$blob" | python3 "$HELPER" field subnet)
   alloc=$(printf '%s' "$blob" | python3 "$HELPER" field alloc)
 
   # The recorded allocation is gone if this park released it, and would also be
   # gone if someone released it by hand. Either way ask for a new one rather
-  # than failing: a NAT on a different address beats no NAT at all.
-  if [ -z "$alloc" ] || [ "$alloc" = "None" ] \
-     || ! aws ec2 describe-addresses --region "$REGION" --allocation-ids "$alloc" >/dev/null 2>&1; then
+  # than failing: a NAT on a different address beats no NAT at all. A failure to
+  # look is not "gone": taking a new address then would change the public IP for
+  # nothing.
+  if [ -n "$alloc" ] && [ "$alloc" != "None" ]; then
+    aws_or_absent InvalidAllocationID.NotFound ec2 describe-addresses --region "$REGION" \
+        --allocation-ids "$alloc" >/dev/null || addrrc=$?
+    if [ "$addrrc" -ge 2 ]; then
+      echo "cannot check Elastic IP $alloc. Nothing was changed." >&2
+      exit 1
+    fi
+  fi
+  if [ -z "$alloc" ] || [ "$alloc" = "None" ] || [ "$addrrc" -eq 1 ]; then
     alloc=$(aws ec2 allocate-address --region "$REGION" --domain vpc \
               --query AllocationId --output text)
     echo "  previous EIP is gone, allocated $alloc"
@@ -555,45 +625,53 @@ alb_discover() {
   # The link from cluster to load balancer runs through the services' target
   # groups. Asking the account for "the ALBs" would also sweep up ones this
   # cluster has nothing to do with.
-  local tgs
+  #
+  # Runs inside $(...), so it returns non-zero on any failure and the caller
+  # stops; an empty answer means no balancer.
+  local tgs lbs
   tgs=$(aws ecs describe-services --cluster "$CLUSTER" --region "$REGION" --services "$@" \
-          --query 'services[].loadBalancers[].targetGroupArn' --output text 2>/dev/null \
-        | tr '\t' '\n' | grep -v '^$' | sort -u)
+          --query 'services[].loadBalancers[].targetGroupArn' --output text) || return 1
+  tgs=$(printf '%s\n' "$tgs" | tr '\t' '\n' | { grep -v -e '^$' -e '^None$' || true; } | sort -u)
   [ -z "$tgs" ] && return 0
   # shellcheck disable=SC2086
-  aws elbv2 describe-target-groups --region "$REGION" --target-group-arns $tgs \
-      --query 'TargetGroups[].LoadBalancerArns[]' --output text 2>/dev/null \
-    | tr '\t' '\n' | grep -v '^$' | sort -u
+  lbs=$(aws elbv2 describe-target-groups --region "$REGION" --target-group-arns $tgs \
+          --query 'TargetGroups[].LoadBalancerArns[]' --output text) || return 1
+  printf '%s\n' "$lbs" | tr '\t' '\n' | { grep -v -e '^$' -e '^None$' || true; } | sort -u
 }
 
 alb_snapshot() {
-  local arn="$1"
+  # Runs inside $(...), so -e is off here and every call checks itself. A
+  # listener or rule that fails to read and is left out of the record is one
+  # unpark never builds back, after park has deleted the balancer.
+  local arn="$1" lsns L
   aws elbv2 describe-load-balancers --region "$REGION" --load-balancer-arns "$arn" \
-      --query 'LoadBalancers[0]' --output json > "$TMP/lb.json"
+      --query 'LoadBalancers[0]' --output json > "$TMP/lb.json" || return 1
   aws elbv2 describe-load-balancer-attributes --region "$REGION" --load-balancer-arn "$arn" \
-      --query 'Attributes' --output json > "$TMP/lbattrs.json"
+      --query 'Attributes' --output json > "$TMP/lbattrs.json" || return 1
   aws elbv2 describe-tags --region "$REGION" --resource-arns "$arn" \
-      --query 'TagDescriptions[0].Tags' --output json > "$TMP/lbtags.json"
+      --query 'TagDescriptions[0].Tags' --output json > "$TMP/lbtags.json" || return 1
 
   : > "$TMP/lsn.jsonl"
-  aws elbv2 describe-listeners --region "$REGION" --load-balancer-arn "$arn" \
-      --query 'Listeners[].ListenerArn' --output text \
-    | tr '\t' '\n' | grep -v '^$' \
-    | while IFS= read -r L; do
-        aws elbv2 describe-listeners --region "$REGION" --listener-arns "$L" \
-            --query 'Listeners[0]' --output json > "$TMP/one-lsn.json"
-        aws elbv2 describe-rules --region "$REGION" --listener-arn "$L" \
-            --query 'Rules' --output json > "$TMP/one-rules.json"
-        python3 -c 'import json,sys
+  lsns=$(aws elbv2 describe-listeners --region "$REGION" --load-balancer-arn "$arn" \
+           --query 'Listeners[].ListenerArn' --output text) || return 1
+  lsns=$(printf '%s\n' "$lsns" | tr '\t' '\n' | { grep -v -e '^$' -e '^None$' || true; })
+  while IFS= read -r L; do
+    [ -n "$L" ] || continue
+    aws elbv2 describe-listeners --region "$REGION" --listener-arns "$L" \
+        --query 'Listeners[0]' --output json > "$TMP/one-lsn.json" || return 1
+    aws elbv2 describe-rules --region "$REGION" --listener-arn "$L" \
+        --query 'Rules' --output json > "$TMP/one-rules.json" || return 1
+    python3 -c 'import json,sys
 print(json.dumps({"listener": json.load(open(sys.argv[1])), "rules": json.load(open(sys.argv[2]))}))' \
-          "$TMP/one-lsn.json" "$TMP/one-rules.json" >> "$TMP/lsn.jsonl"
-      done
+      "$TMP/one-lsn.json" "$TMP/one-rules.json" >> "$TMP/lsn.jsonl" || return 1
+  done <<< "$lsns"
 
   # The web ACL is attached to the balancer, not described by it, so it dies with
   # the balancer and a rebuild comes back unprotected. Record it to put it back.
+  # A balancer with no ACL reads as None; a failure to read is not "no ACL".
   local acl
   acl=$(aws wafv2 get-web-acl-for-resource --region "$REGION" --resource-arn "$arn" \
-          --query 'WebACL.ARN' --output text 2>/dev/null) || acl=""
+          --query 'WebACL.ARN' --output text) || return 1
   [ "$acl" = None ] && acl=""
 
   python3 "$ALBHELPER" snapshot "$TMP/lb.json" "$TMP/lbattrs.json" "$TMP/lbtags.json" "$TMP/lsn.jsonl" \
@@ -760,28 +838,36 @@ sys.stdout.write(json.dumps(json.load(sys.stdin)["actions"]))' > "$TMP/rule-act.
 }
 
 # The balancer Terraform built, found by the name park recorded. Prints its ARN,
-# or nothing when it does not exist.
+# or nothing when it does not exist. Returns non-zero when it cannot tell.
 alb_adopt_arn() {
-  local name
+  local name rc=0
   name=$(printf '%s' "$1" | python3 "$ALBHELPER" get alb.name)
-  aws elbv2 describe-load-balancers --region "$REGION" --names "$name" \
-      --query 'LoadBalancers[0].LoadBalancerArn' --output text 2>/dev/null || true
+  aws_or_absent LoadBalancerNotFound elbv2 describe-load-balancers --region "$REGION" --names "$name" \
+      --query 'LoadBalancers[0].LoadBalancerArn' --output text || rc=$?
+  [ "$rc" -le 1 ]
 }
 
 # Before unpark changes anything: the balancer and every recorded listener port
 # must already exist. Without them there is nothing to add rules to, and building
 # them here is the drift --alb-adopt exists to prevent.
 alb_adopt_check() {
-  local blob="$1" arn name port missing=""
+  local blob="$1" arn name port ports missing=""
   name=$(printf '%s' "$blob" | python3 "$ALBHELPER" get alb.name)
-  arn=$(alb_adopt_arn "$blob")
+  if ! arn=$(alb_adopt_arn "$blob"); then
+    echo "cannot look up $name. Nothing was changed." >&2
+    exit 1
+  fi
   if [ -z "$arn" ] || [ "$arn" = None ]; then
     echo "park recorded that Terraform builds $name, and it does not exist yet." >&2
     echo "Run the Terraform apply that builds it, then unpark again. Nothing was changed." >&2
     exit 1
   fi
-  aws elbv2 describe-listeners --region "$REGION" --load-balancer-arn "$arn" \
-      --query 'Listeners[].Port' --output text | tr '\t' '\n' | grep -v '^$' > "$TMP/live-ports.txt" || true
+  if ! ports=$(aws elbv2 describe-listeners --region "$REGION" --load-balancer-arn "$arn" \
+                 --query 'Listeners[].Port' --output text); then
+    echo "cannot read the listeners of $name. Nothing was changed." >&2
+    exit 1
+  fi
+  printf '%s\n' "$ports" | tr '\t' '\n' | { grep -v '^$' || true; } > "$TMP/live-ports.txt"
   for port in $(printf '%s' "$blob" | python3 -c 'import json,sys
 for l in json.load(sys.stdin)["listeners"]: print(l["port"])'); do
     grep -qx "$port" "$TMP/live-ports.txt" || missing="$missing $port"
@@ -1043,14 +1129,15 @@ case "$ACTION" in
 
 status)
   SVC=()
-  while IFS= read -r line; do SVC+=("$line"); done < <(list_services)
+  load_services
   if [ "${#SVC[@]}" -eq 0 ]; then echo "no services in $CLUSTER"; exit 0; fi
   echo "live services in $CLUSTER:"
   describe_services "${SVC[@]}" | python3 -c 'import json,sys
 for s in sorted(json.load(sys.stdin), key=lambda x: x["service"]):
     print("  {:<36} desired={} running={}".format(s["service"], s["desired"], s["running"]))'
   echo
-  if STATE=$(read_state); then
+  if ssm_read "$PARAM"; then
+    STATE="$REPLY"
     echo "park state recorded at $PARAM:"
     printf '%s\n' "$STATE" | python3 -m json.tool | sed 's/^/  /'
     if printf '%s' "$STATE" | python3 "$HELPER" nat_of | grep -q .; then
@@ -1062,8 +1149,8 @@ for s in sorted(json.load(sys.stdin), key=lambda x: x["service"]):
   else
     echo "no park state at $PARAM (not parked by this tool)"
   fi
-  if ALBSTATE=$(aws ssm get-parameter --name "$ALB_PARAM" --region "$REGION" \
-                  --query 'Parameter.Value' --output text 2>/dev/null); then
+  if ssm_read "$ALB_PARAM"; then
+    ALBSTATE="$REPLY"
     echo
     echo "load balancer state recorded at $ALB_PARAM:"
     printf '%s\n' "$ALBSTATE" | python3 -m json.tool | sed 's/^/  /'
@@ -1075,7 +1162,7 @@ park)
   if [ -n "$ONLY" ]; then
     IFS=',' read -r -a SVC <<< "$ONLY"
   else
-    while IFS= read -r line; do SVC+=("$line"); done < <(list_services)
+    load_services
   fi
   if [ "${#SVC[@]}" -eq 0 ]; then echo "no services to park"; exit 0; fi
 
@@ -1091,7 +1178,10 @@ park)
 
   ALBBLOB=""
   if [ "$WITH_ALB" -eq 1 ]; then
-    ALB_ARNS=$(alb_discover "${SVC[@]}")
+    if ! ALB_ARNS=$(alb_discover "${SVC[@]}"); then
+      echo "cannot find the load balancer in front of the selected services. Nothing was changed." >&2
+      exit 1
+    fi
     if [ -z "$ALB_ARNS" ]; then
       echo "no load balancer reachable from the selected services; parking services only"
     elif [ "$(printf '%s\n' "$ALB_ARNS" | wc -l | tr -d ' ')" -gt 1 ]; then
@@ -1101,16 +1191,17 @@ park)
       echo "narrow the park with --only, or park them in separate runs" >&2
       exit 1
     else
-      SNAP=$(alb_snapshot "$ALB_ARNS")
+      if ! SNAP=$(alb_snapshot "$ALB_ARNS"); then
+        echo "cannot record $ALB_ARNS. Nothing was changed." >&2
+        exit 1
+      fi
       printf '%s' "$SNAP" > "$TMP/alb-snap.json"
       OLDDNS=$(printf '%s' "$SNAP" | python3 "$ALBHELPER" get alb.previousDnsName)
       alb_dns_find "$OLDDNS"
       # A park that stopped after moving DNS left the records on the parked page,
       # so this search finds nothing. The last park's record of this same
       # balancer still lists them.
-      if [ ! -s "$TMP/dns.jsonl" ] \
-         && PRIORALB=$(aws ssm get-parameter --name "$ALB_PARAM" --region "$REGION" \
-                         --query 'Parameter.Value' --output text 2>/dev/null) \
+      if [ ! -s "$TMP/dns.jsonl" ] && ssm_read "$ALB_PARAM" && PRIORALB="$REPLY" \
          && [ "$(printf '%s' "$PRIORALB" | python3 "$ALBHELPER" get alb.previousArn)" = "$ALB_ARNS" ]; then
         printf '%s' "$PRIORALB" | python3 "$ALBHELPER" iter dns > "$TMP/dns.jsonl"
         echo "no record points at $OLDDNS any more; using the records the last park of it saved"
@@ -1122,9 +1213,8 @@ park)
         exit 1
       fi
       if [ -s "$TMP/dns.jsonl" ] && [ -z "$PARKED_PAGE" ]; then
-        if SETTINGS=$(aws ssm get-parameter --name "$SETTINGS_PARAM" --region "$REGION" \
-                        --query 'Parameter.Value' --output text 2>/dev/null); then
-          PARKED_PAGE=$(printf '%s' "$SETTINGS" | python3 "$ALBHELPER" get parkedPage)
+        if ssm_read "$SETTINGS_PARAM"; then
+          PARKED_PAGE=$(printf '%s' "$REPLY" | python3 "$ALBHELPER" get parkedPage)
         fi
         if [ -z "$PARKED_PAGE" ]; then
           echo "no parked page for $CLUSTER. Without one, its names would stop resolving." >&2
@@ -1137,8 +1227,11 @@ park)
     fi
   fi
 
+  # A record that exists and cannot be read must stop the park: writing over it
+  # unmerged would replace the counts unpark needs.
   PRIOR=""
-  if read_state > "$TMP/prior.json" 2>/dev/null && [ -s "$TMP/prior.json" ]; then
+  if ssm_read "$PARAM" && [ -n "$REPLY" ]; then
+    printf '%s\n' "$REPLY" > "$TMP/prior.json"
     PRIOR="$TMP/prior.json"
   fi
   BLOB=$(describe_services "${SVC[@]}" | python3 "$HELPER" blob "$CLUSTER" "$REGION" "$NAT_ARG" "$PRIOR")
@@ -1244,15 +1337,19 @@ park)
   ;;
 
 unpark)
-  ALBSTATE=$(aws ssm get-parameter --name "$ALB_PARAM" --region "$REGION" \
-               --query 'Parameter.Value' --output text 2>/dev/null) || ALBSTATE=""
+  # Unreadable is not absent. Taking an unreadable record for a missing one
+  # would bring back half the environment and exit 0.
+  ALBSTATE=""
+  if ssm_read "$ALB_PARAM"; then ALBSTATE="$REPLY"; fi
   if [ "$ALB_ONLY" = 1 ]; then
     if [ -z "$ALBSTATE" ]; then
       echo "no load balancer state at $ALB_PARAM" >&2
       exit 1
     fi
     STATE='{"services":{}}'
-  elif ! STATE=$(read_state); then
+  elif ssm_read "$PARAM"; then
+    STATE="$REPLY"
+  else
     if [ -z "$ALBSTATE" ]; then
       echo "no park state at $PARAM; refusing to guess desired counts" >&2
       exit 1
